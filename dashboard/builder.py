@@ -161,13 +161,20 @@ def _parse_congress_date(s):
         return date_type.min
 
 
-def get_recent_congressional_trades(conn, limit=60):
+def get_recent_congressional_trades(conn, limit=120):
     cur = conn.execute("""
         SELECT member_name, ticker, asset_description, transaction_type,
                transaction_date, filing_date, amount_min_usd, amount_max_usd, source_url
         FROM congressional_trades
         WHERE ticker IS NOT NULL AND ticker != ''
           AND amount_min_usd IS NOT NULL
+        ORDER BY
+          substr(transaction_date, 7, 4) DESC,
+          CAST(substr(transaction_date, 1, instr(transaction_date,'/')-1) AS INTEGER) DESC,
+          CAST(substr(substr(transaction_date, instr(transaction_date,'/')+1), 1, instr(substr(transaction_date, instr(transaction_date,'/')+1),'/')-1) AS INTEGER) DESC,
+          substr(filing_date, instr(filing_date,'/')+instr(substr(filing_date,instr(filing_date,'/')+1),'/')+1) DESC,
+          CAST(substr(filing_date, 1, instr(filing_date,'/')-1) AS INTEGER) DESC,
+          id DESC
         LIMIT ?
     """, (limit,))
     return cur.fetchall()
