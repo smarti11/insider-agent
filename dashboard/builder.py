@@ -17,7 +17,7 @@ try:  # PHASE_A_HOOK
     PHASE_A_AVAILABLE = True
 except ImportError:
     PHASE_A_AVAILABLE = False
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date as date_type
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
@@ -153,18 +153,21 @@ def get_summary_stats(conn):
 
 
 
+def _parse_congress_date(s):
+    """Parse M/D/YYYY or MM/DD/YYYY → date object. Returns date.min on failure."""
+    try:
+        return datetime.strptime(s.strip(), "%m/%d/%Y").date()
+    except Exception:
+        return date_type.min
+
+
 def get_recent_congressional_trades(conn, limit=60):
     cur = conn.execute("""
         SELECT member_name, ticker, asset_description, transaction_type,
-               transaction_date, amount_min_usd, amount_max_usd, source_url
+               transaction_date, filing_date, amount_min_usd, amount_max_usd, source_url
         FROM congressional_trades
         WHERE ticker IS NOT NULL AND ticker != ''
           AND amount_min_usd IS NOT NULL
-        ORDER BY 
-          substr(transaction_date, 7, 4) DESC,
-          CAST(substr(transaction_date, 1, instr(transaction_date,'/')-1) AS INTEGER) DESC,
-          CAST(substr(substr(transaction_date, instr(transaction_date,'/')+1), 1, instr(substr(transaction_date, instr(transaction_date,'/')+1),'/')-1) AS INTEGER) DESC,
-          id DESC
         LIMIT ?
     """, (limit,))
     return cur.fetchall()
@@ -322,21 +325,32 @@ def build_html():
 
 
 
-    # Build congressional trade rows
-    cong_rows = []
-    for c in cong_trades:
-        type_color = '#7ee787' if c['transaction_type']=='PURCHASE' else '#ff7b72' if c['transaction_type']=='SALE' else '#8b949e'
-        cong_rows.append(f"""
+    # Build congressional trade rows — split BUY/SELL, sort most-recent-first
+    def _cong_sort_key(c):
+        return (
+            _parse_congress_date(c['transaction_date'] or ''),
+            _parse_congress_date(c['filing_date'] or ''),
+        )
+
+    def _build_cong_rows(trades):
+        rows = []
+        for c in trades:
+            rows.append(f"""
         <tr>
           <td>{c['transaction_date']}</td>
           <td>{c['member_name']}</td>
           <td class="ticker">{c['ticker']}</td>
-          <td style="color:{type_color};font-weight:bold;">{c['transaction_type']}</td>
           <td class="num">{fmt_amount_range(c['amount_min_usd'], c['amount_max_usd'])}</td>
           <td>{(c['asset_description'] or '')[:60]}</td>
-        </tr>
-        """)
-    cong_html_rows = '\n'.join(cong_rows) if cong_rows else '<tr><td colspan="6" class="muted">No congressional trades yet (parser running)</td></tr>'
+        </tr>""")
+        return '\n'.join(rows) if rows else '<tr><td colspan="5" class="muted">No trades</td></tr>'
+
+    cong_buys  = sorted([c for c in cong_trades if c['transaction_type'] == 'PURCHASE'],
+                        key=_cong_sort_key, reverse=True)
+    cong_sells = sorted([c for c in cong_trades if c['transaction_type'] == 'SALE'],
+                        key=_cong_sort_key, reverse=True)
+    cong_buy_rows  = _build_cong_rows(cong_buys)
+    cong_sell_rows = _build_cong_rows(cong_sells)
 
     # Build House PTR rows
     house_rows = []
@@ -474,14 +488,26 @@ def build_html():
   </table>
 </div>
 
-<div class="section"><details><summary><span class="section-title">CONGRESSIONAL TRADES</span></summary>
-  <div class="section-detail">Stock trades by U.S. Representatives (parsed from PTR PDFs)</div>
+<div class="section"><details><summary><span class="section-title">CONGRESSIONAL BUYS</span></summary>
+  <div class="section-detail">PURCHASE transactions by U.S. Representatives (parsed from PTR PDFs) · newest first</div>
   <table>
     <thead>
-      <tr><th>Date</th><th>Member</th><th>Ticker</th><th>Type</th><th>Amount</th><th>Asset</th></tr>
+      <tr><th>Date</th><th>Member</th><th>Ticker</th><th>Amount</th><th>Asset</th></tr>
     </thead>
     <tbody>
-      {cong_html_rows}
+      {cong_buy_rows}
+    </tbody>
+  </table>
+</div>
+
+<div class="section"><details><summary><span class="section-title">CONGRESSIONAL SELLS</span></summary>
+  <div class="section-detail">SALE transactions by U.S. Representatives (parsed from PTR PDFs) · newest first</div>
+  <table>
+    <thead>
+      <tr><th>Date</th><th>Member</th><th>Ticker</th><th>Amount</th><th>Asset</th></tr>
+    </thead>
+    <tbody>
+      {cong_sell_rows}
     </tbody>
   </table>
 </div>
