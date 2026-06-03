@@ -288,6 +288,11 @@ def parse_one_transaction(lines, anchor_idx, start, end, skip_set=None):
         return None
     
     txn_date = date_match.group(1)
+    try:
+        if datetime.strptime(txn_date, "%m/%d/%Y").date() > datetime.now().date():
+            return None
+    except ValueError:
+        pass
     before = anchor_line[:date_match.start()].strip()
     after = anchor_line[date_match.end():].strip()
     
