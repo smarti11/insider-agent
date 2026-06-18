@@ -34,7 +34,6 @@ CLUSTER_MIN_INSIDERS = 2
 
 def get_conn():
     conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row  # ROW_FACTORY_FIX
     conn.row_factory = sqlite3.Row
     return conn
 

@@ -23,6 +23,7 @@ Dollar amounts are reported as ranges per House rules:
 import io
 import logging
 import re
+import sqlite3
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -33,15 +34,16 @@ from pathlib import Path
 import fitz
 import requests
 
+from config.settings import USER_AGENT, HOUSE_REQUEST_DELAY
+
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "Steve Insider-Agent steve@collaborease.com"
 HEADERS = {"User-Agent": USER_AGENT}
 
 ZIP_URL_TEMPLATE = "https://disclosures-clerk.house.gov/public_disc/financial-pdfs/{year}FD.zip"
 PDF_URL_TEMPLATE = "https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/{year}/{doc_id}.pdf"
 
-REQUEST_DELAY = 0.5  # House Clerk has stricter limits than SEC
+REQUEST_DELAY = HOUSE_REQUEST_DELAY
 
 # Amount range parser: maps PTR amount labels to (min, max) tuples
 AMOUNT_RANGES = {
@@ -501,54 +503,73 @@ def store_congressional_trades(filing, transactions, source_url):
                     source_url, now,
                 ))
                 added += 1
-            except Exception:
+            except sqlite3.IntegrityError:
+                skipped += 1
+            except Exception as e:
+                logger.warning(f"House insert failed for {disclosure_id}: {e}")
                 skipped += 1
     return added, skipped
 
 
 def fetch_year_ptrs(year, max_filings=None, verbose=True):
     """Fetch and parse all PTRs for a given year."""
+    from db.database import is_house_doc_processed
+
     if verbose:
         print(f"\n=== Fetching House PTRs for {year} ===")
-    
+
     xml_text = fetch_index_xml(year)
     if not xml_text:
         return 0, 0, 0
-    
+
     all_filings = parse_index_xml(xml_text)
     ptrs = [f for f in all_filings if f["filing_type"] == "P"]
-    
+
     if verbose:
         print(f"Total filings: {len(all_filings)}, PTRs: {len(ptrs)}")
-    
+
     if max_filings:
         ptrs = ptrs[:max_filings]
-    
+
     total_added = 0
     total_skipped = 0
     parse_errors = 0
-    
+    docs_skipped = 0
+
     for i, filing in enumerate(ptrs, 1):
-        pdf_url = PDF_URL_TEMPLATE.format(year=year, doc_id=filing["doc_id"])
-        pdf_bytes = fetch_ptr_pdf(filing["doc_id"], year)
-        
+        doc_id = filing["doc_id"]
+        if is_house_doc_processed(doc_id):
+            docs_skipped += 1
+            continue
+
+        pdf_url = PDF_URL_TEMPLATE.format(year=year, doc_id=doc_id)
+        pdf_bytes = fetch_ptr_pdf(doc_id, year)
+
         if not pdf_bytes:
             parse_errors += 1
             continue
-        
+
         transactions = parse_ptr_pdf(pdf_bytes)
         if not transactions:
             continue
-        
+
         added, skipped = store_congressional_trades(filing, transactions, pdf_url)
         total_added += added
         total_skipped += skipped
-        
+
         if verbose and i % 10 == 0:
-            print(f"  [{i}/{len(ptrs)}] added={total_added} skipped={total_skipped} errors={parse_errors}")
-    
+            print(
+                f"  [{i}/{len(ptrs)}] added={total_added} skipped={total_skipped} "
+                f"doc_skip={docs_skipped} errors={parse_errors}"
+            )
+
     if verbose:
-        print(f"Done {year}: added={total_added} skipped={total_skipped} errors={parse_errors}")
+        print(
+            f"Done {year}: added={total_added} skipped={total_skipped} "
+            f"doc_skip={docs_skipped} errors={parse_errors}"
+        )
+    elif docs_skipped:
+        logger.info(f"  House {year}: skipped {docs_skipped} already-processed PTR PDFs")
     
     sys.path.insert(0, str(Path(__file__).parent.parent))
     from db.database import get_conn

@@ -11,6 +11,7 @@ SEC requires User-Agent identifying who's making requests. Rate limit: 10 req/se
 
 import logging
 import re
+import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -18,18 +19,16 @@ from pathlib import Path
 
 import requests
 
+from config.settings import USER_AGENT, SEC_REQUEST_DELAY
+
 logger = logging.getLogger(__name__)
 
-# Configurable User-Agent — SEC requires real contact info
-USER_AGENT = "Steve Insider-Agent steve@collaborease.com"
 HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-# SEC EDGAR endpoints
 DAILY_INDEX_URL = "https://www.sec.gov/Archives/edgar/daily-index/{year}/QTR{quarter}/form.{date}.idx"
 FILING_BASE_URL = "https://www.sec.gov/Archives/edgar/data"
 
-# Polite rate limiting — SEC allows 10/sec but we go slower
-REQUEST_DELAY = 0.15  # ~6.6 req/sec
+REQUEST_DELAY = SEC_REQUEST_DELAY
 
 
 def get_quarter(date_obj):
@@ -93,8 +92,8 @@ def fetch_daily_form4_index(date_obj):
         date_filed = line[91:103].strip()
         filename = line[103:].strip()
 
-        # Only Form 4 (not 4/A amendments yet — keep it simple for now)
-        if form_type == "4":
+        # Form 4 and amendments (4/A)
+        if form_type in ("4", "4/A"):
             filings.append({
                 "form_type": form_type,
                 "company": company,
@@ -272,19 +271,17 @@ def store_transactions(transactions, accession_number, filing_date):
                     txn["source_url"], now,
                 ))
                 added += 1
-            except Exception as e:
-                # UNIQUE constraint failure means already stored
+            except sqlite3.IntegrityError:
                 skipped += 1
+            except Exception as e:
+                logger.warning(f"Insert failed for {accession_number}: {e}")
     return added, skipped
 
 
 def fetch_date(date_obj, max_filings=None, verbose=True):
-    """Fetch all Form 4 filings for one date and store in DB.
+    """Fetch all Form 4 filings for one date and store in DB."""
+    from db.database import get_conn, get_known_sec_accessions, mark_sec_filing_processed
 
-    max_filings: optional limit for testing
-    verbose: print progress
-    """
-    from db.database import get_conn
     date_str = date_obj.strftime("%Y-%m-%d")
     if verbose:
         print(f"\n=== Fetching Form 4 index for {date_str} ===")
@@ -296,12 +293,20 @@ def fetch_date(date_obj, max_filings=None, verbose=True):
     if max_filings:
         filings = filings[:max_filings]
 
+    known_accessions = get_known_sec_accessions()
     total_added = 0
     total_skipped = 0
+    filings_skipped = 0
     parse_errors = 0
+    now = datetime.now().isoformat()
 
     for i, filing in enumerate(filings, 1):
         index_url, accession = get_filing_xml_url(filing["filename"], filing["cik"])
+
+        if accession in known_accessions:
+            filings_skipped += 1
+            continue
+
         xml_url = find_form4_xml(index_url)
         if not xml_url:
             parse_errors += 1
@@ -313,27 +318,41 @@ def fetch_date(date_obj, max_filings=None, verbose=True):
             continue
 
         transactions = parse_form4_xml(resp.text, xml_url)
-        if not transactions:
-            continue
+        if transactions:
+            added, skipped = store_transactions(transactions, accession, date_str)
+            total_added += added
+            total_skipped += skipped
 
-        added, skipped = store_transactions(transactions, accession, date_str)
-        total_added += added
-        total_skipped += skipped
+        mark_sec_filing_processed(accession, date_str, now)
+        known_accessions.add(accession)
 
         if verbose and i % 25 == 0:
-            print(f"  [{i}/{len(filings)}] added={total_added} skipped={total_skipped} errors={parse_errors}")
+            print(
+                f"  [{i}/{len(filings)}] added={total_added} skipped={total_skipped} "
+                f"filing_skip={filings_skipped} errors={parse_errors}"
+            )
 
     if verbose:
-        print(f"Done {date_str}: added={total_added} skipped={total_skipped} errors={parse_errors}")
+        print(
+            f"Done {date_str}: added={total_added} txn_skip={total_skipped} "
+            f"filing_skip={filings_skipped} errors={parse_errors}"
+        )
+    elif filings_skipped:
+        logger.info(
+            f"  {date_str}: skipped {filings_skipped} already-processed filings "
+            f"(fetched {len(filings) - filings_skipped} new)"
+        )
 
-    # Log to fetch_log
     with get_conn() as conn:
         conn.execute("""
             INSERT INTO fetch_log (fetch_ts, source, date_fetched, items_added, items_skipped, error)
             VALUES (?,?,?,?,?,?)
-        """, (datetime.now().isoformat(), "SEC_EDGAR_FORM_4", date_str, total_added, total_skipped, ""))
+        """, (
+            datetime.now().isoformat(), "SEC_EDGAR_FORM_4", date_str,
+            total_added, total_skipped + filings_skipped, "",
+        ))
 
-    return total_added, total_skipped, parse_errors
+    return total_added, total_skipped + filings_skipped, parse_errors
 
 
 if __name__ == "__main__":
