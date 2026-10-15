@@ -48,6 +48,20 @@ def parse_congress_date_to_iso(date_str):
         return None
 
 
+def _congress_window(conn, days_back):
+    """Register congress_iso() on conn and return (sql_clause, params).
+
+    congressional_trades dates are stored as M/D/YYYY text, so they can't be
+    compared to date('now', ...) directly. Filters on filing_date (disclosure),
+    since transactions are typically disclosed 30-45 days late and a
+    transaction-date window would hide nearly everything recent.
+    """
+    conn.create_function("congress_iso", 1, parse_congress_date_to_iso,
+                         deterministic=True)
+    return ("AND congress_iso(filing_date) >= date('now', ?, 'localtime')",
+            (f"-{days_back} days",))
+
+
 def bracket_midpoint(amount_min, amount_max):
     """Return midpoint for a disclosure amount bracket."""
     if not amount_min:
@@ -64,7 +78,8 @@ def bracket_midpoint(amount_min, amount_max):
 def get_convergence_long_high(conn, days_back=30):
     """Tickers where 2+ insiders AND 1+ Congress member are buying."""
     try:
-        rows = conn.execute("""
+        cw_sql, cw_params = _congress_window(conn, days_back)
+        rows = conn.execute(f"""
             WITH insider_buys AS (
                 SELECT
                     ticker,
@@ -93,6 +108,7 @@ def get_convergence_long_high(conn, days_back=30):
                 WHERE transaction_type = 'PURCHASE'
                   AND ticker IS NOT NULL AND ticker != ''
                   AND LENGTH(ticker) <= 5
+                  {cw_sql}
                 GROUP BY ticker
                 HAVING COUNT(DISTINCT member_name) >= 1
             )
@@ -114,7 +130,7 @@ def get_convergence_long_high(conn, days_back=30):
             ORDER BY (ib.n_insiders + cb.n_members) DESC,
                      ib.total_dollar DESC
             LIMIT 40
-        """, (f"-{days_back} days",)).fetchall()
+        """, (f"-{days_back} days", *cw_params)).fetchall()
         return rows
     except Exception as e:
         logger.warning(f"get_convergence_long_high failed: {e}")
@@ -148,6 +164,7 @@ def get_convergence_long_medium(conn, days_back=30, exclude_tickers=None):
             HAVING COUNT(DISTINCT insider_name) >= 3
         """, (f"-{days_back} days", *excl)).fetchall()
 
+        cw_sql, cw_params = _congress_window(conn, days_back)
         congress_rows = conn.execute(f"""
             SELECT
                 ticker,
@@ -161,10 +178,11 @@ def get_convergence_long_medium(conn, days_back=30, exclude_tickers=None):
             WHERE transaction_type = 'PURCHASE'
               AND ticker IS NOT NULL AND ticker != ''
               AND LENGTH(ticker) <= 5
+              {cw_sql}
               {excl_clause}
             GROUP BY ticker
             HAVING COUNT(DISTINCT member_name) >= 2
-        """, excl).fetchall()
+        """, (*cw_params, *excl)).fetchall()
 
         # Merge, enrich with sector
         combined = {}
@@ -204,7 +222,8 @@ def get_convergence_long_medium(conn, days_back=30, exclude_tickers=None):
 def get_short_watch(conn, days_back=30):
     """Tickers where 3+ insiders AND 1+ Congress member are selling."""
     try:
-        rows = conn.execute("""
+        cw_sql, cw_params = _congress_window(conn, days_back)
+        rows = conn.execute(f"""
             WITH insider_sells AS (
                 SELECT
                     ticker,
@@ -237,6 +256,7 @@ def get_short_watch(conn, days_back=30):
                 WHERE transaction_type = 'SALE'
                   AND ticker IS NOT NULL AND ticker != ''
                   AND LENGTH(ticker) <= 5
+                  {cw_sql}
                 GROUP BY ticker
                 HAVING COUNT(DISTINCT member_name) >= 1
             )
@@ -257,7 +277,7 @@ def get_short_watch(conn, days_back=30):
             WHERE COALESCE(cb.n_buyers, 0) < 2
             ORDER BY (isell.n_insiders + cs.n_members) DESC
             LIMIT 30
-        """, (f"-{days_back} days", f"-{days_back} days")).fetchall()
+        """, (f"-{days_back} days", f"-{days_back} days", *cw_params)).fetchall()
         return rows
     except Exception as e:
         logger.warning(f"get_short_watch failed: {e}")
@@ -288,7 +308,8 @@ def get_sector_heatmap(conn, days_back=30):
             GROUP BY COALESCE(NULLIF(ts.sector,''), 'Unknown')
         """, (f"-{days_back} days",)).fetchall()
 
-        congress_rows = conn.execute("""
+        cw_sql, cw_params = _congress_window(conn, days_back)
+        congress_rows = conn.execute(f"""
             SELECT
                 COALESCE(NULLIF(ts.sector,''), 'Unknown') AS sector,
                 SUM(CASE WHEN ct.transaction_type='PURCHASE' THEN 1 ELSE 0 END) AS c_buys,
@@ -297,8 +318,9 @@ def get_sector_heatmap(conn, days_back=30):
             LEFT JOIN ticker_sectors ts ON ts.ticker = ct.ticker
             WHERE ct.ticker IS NOT NULL AND ct.ticker != ''
               AND LENGTH(ct.ticker) <= 5
+              {cw_sql.replace("filing_date", "ct.filing_date")}
             GROUP BY COALESCE(NULLIF(ts.sector,''), 'Unknown')
-        """).fetchall()
+        """, cw_params).fetchall()
 
         # Merge in Python
         insider_map = {r["sector"]: r for r in insider_rows}
